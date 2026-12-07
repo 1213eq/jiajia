@@ -564,8 +564,10 @@
 
     async function loadThreeModule() {
       const cdns = [
+        'https://cdn.staticfile.net/three.js/0.160.0/three.module.min.js',
+        'https://registry.npmmirror.com/three/0.160.0/files/build/three.module.js',
         'https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js',
-        'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js',
+        'https://fastly.jsdelivr.net/npm/three@0.160.0/build/three.module.js',
         'https://unpkg.com/three@0.160.0/build/three.module.js'
       ];
       for (const url of cdns) {
@@ -1969,10 +1971,14 @@
     }
 
     function finishIntroImmediately() {
+      const wasActive = introActive;
       introActive = false;
       introTime = INTRO_DURATION;
       skipIntroBtn.classList.add('hidden');
-      phaseTextEl.textContent = '星河圣诞树 · 手势/触控互动中';
+      phaseTextEl.textContent = cameraActive ? '星河圣诞树 · 隔空手势操控中' : '点左下角「📷 手势」开启隔空操控';
+      if (wasActive && !cameraActive) {
+        showToast('✨ 点击左下角「📷 手势」即可开启摄像头隔空操控', 3600);
+      }
     }
 
     skipIntroBtn.addEventListener('click', finishIntroImmediately);
@@ -2107,57 +2113,165 @@
 
     let cameraActive = false;
     let cameraStream = null;
+    let syntheticCamMode = false;
     let handsInstance = null;
+    let handsReady = false;
     let mpSending = false;
     let mpLoopId = null;
+    let mpFrameCounter = 0;
+
+    // Offscreen 2D RGBA canvas bridge fixes Xiaomi/Android/WeChat WebGL EXTERNAL_OES black video texture bug!
+    const mpInputCanvas = document.createElement('canvas');
+    mpInputCanvas.width = 240;
+    mpInputCanvas.height = 320;
+    const mpInputCtx = mpInputCanvas.getContext('2d', { willReadFrequently: false });
 
     let smoothedHandX = null;
     let gestureStreakName = 'none';
     let gestureStreakFrames = 0;
 
-    function loadExternalScript(src) {
-      return new Promise((resolve, reject) => {
-        const s = document.createElement('script');
-        s.src = src;
-        s.crossOrigin = 'anonymous';
-        s.onload = () => resolve();
-        s.onerror = () => {
-          s.remove();
-          reject(new Error('Script load failed: ' + src));
-        };
-        document.head.appendChild(s);
-      });
+    const MP_CDN_BASES = [
+      'https://unpkg.com/@mediapipe/hands@0.4.1675469240',
+      'https://registry.npmmirror.com/@mediapipe/hands/0.4.1675469240/files',
+      'https://fastly.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240',
+      'https://testingcf.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240',
+      'https://gcore.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240',
+      'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240'
+    ];
+    const mpBlobUrls = {};
+
+    function getMimeForMpFile(file) {
+      if (file.endsWith('.wasm')) return 'application/wasm';
+      if (file.endsWith('.js')) return 'text/javascript';
+      return 'application/octet-stream';
+    }
+
+    async function fetchFromSingleBase(base, file, asText, signal) {
+      const resp = await fetch(`${base}/${file}`, { signal, mode: 'cors' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (asText) {
+        const txt = await resp.text();
+        if (!txt || txt.length < 32) throw new Error('Empty script');
+        return txt;
+      }
+      const buf = await resp.arrayBuffer();
+      if (!buf || buf.byteLength < 64) throw new Error('Empty binary');
+      return buf;
+    }
+
+    // Hedged multi-CDN race: starts mirror #2 after 2.2s if mirror #1 hasn't finished yet, so whichever is fastest on Xiaomi/iPhone wins immediately!
+    async function hedgedFetchMp(file, asText) {
+      const controllers = [];
+      try {
+        return await new Promise((resolve, reject) => {
+          let settled = false;
+          let failCount = 0;
+          const total = MP_CDN_BASES.length;
+
+          MP_CDN_BASES.forEach((base, idx) => {
+            setTimeout(() => {
+              if (settled) return;
+              const ctrl = new AbortController();
+              controllers.push(ctrl);
+              const timeoutId = setTimeout(() => ctrl.abort(), 16000);
+              fetchFromSingleBase(base, file, asText, ctrl.signal)
+                .then((res) => {
+                  clearTimeout(timeoutId);
+                  if (!settled) {
+                    settled = true;
+                    controllers.forEach((c) => { if (c !== ctrl) c.abort(); });
+                    resolve(res);
+                  }
+                })
+                .catch(() => {
+                  clearTimeout(timeoutId);
+                  failCount++;
+                  if (!settled && failCount >= total) {
+                    reject(new Error(`手势模型下载超时 (${file})`));
+                  }
+                });
+            }, idx * 2200);
+          });
+        });
+      } finally {
+        // clean exit
+      }
+    }
+
+    async function fetchTextWithFallback(file) {
+      return await hedgedFetchMp(file, true);
+    }
+
+    async function fetchBlobUrlWithFallback(file) {
+      if (mpBlobUrls[file]) return mpBlobUrls[file];
+      const buf = await hedgedFetchMp(file, false);
+      const blob = new Blob([buf], { type: getMimeForMpFile(file) });
+      const blobUrl = URL.createObjectURL(blob);
+      mpBlobUrls[file] = blobUrl;
+      return blobUrl;
+    }
+
+    async function checkWasmSimdSupport() {
+      try {
+        // Minimal valid WASM SIMD v128 module bytes
+        return WebAssembly.validate(new Uint8Array([
+          0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11
+        ]));
+      } catch (_e) {
+        return false;
+      }
     }
 
     async function ensureMediaPipeHandsLoaded() {
-      if (window.Hands && handsInstance) return;
-      const bases = [
-        'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240',
-        'https://unpkg.com/@mediapipe/hands@0.4.1675469240'
-      ];
-      let loadedBase = null;
-      for (const base of bases) {
-        try {
-          if (!window.Hands) {
-            await loadExternalScript(`${base}/hands.js`);
-          }
-          if (window.Hands) {
-            loadedBase = base;
-            break;
-          }
-        } catch (_err) {
-          // try fallback CDN
-        }
-      }
-      if (!window.Hands || !loadedBase) {
-        throw new Error('MediaPipe 手势模型加载失败，请检查网络连接');
+      if (handsInstance && handsReady) return;
+
+      // 1. Load hands.js via fetch + inline Blob script so blocked foreign CDNs fail over cleanly in <1s
+      if (!window.Hands) {
+        camStatusEl.textContent = '正在连接国内手势加速源...';
+        const handsJsCode = await fetchTextWithFallback('hands.js', 7000);
+        const jsBlobUrl = URL.createObjectURL(new Blob([handsJsCode], { type: 'text/javascript' }));
+        await new Promise((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = jsBlobUrl;
+          s.onload = () => resolve();
+          s.onerror = () => reject(new Error('手势核心脚本解析失败'));
+          document.head.appendChild(s);
+        });
       }
 
+      if (!window.Hands) {
+        throw new Error('手势核心库加载异常');
+      }
+
+      // 2. Pre-fetch every binary & loader sub-asset into local RAM Blob URLs with per-file multi-CDN fallback!
+      const useSimd = await checkWasmSimdSupport();
+      const wasmJsName = useSimd ? 'hands_solution_simd_wasm_bin.js' : 'hands_solution_wasm_bin.js';
+      const wasmBinName = useSimd ? 'hands_solution_simd_wasm_bin.wasm' : 'hands_solution_wasm_bin.wasm';
+      const requiredFiles = [
+        'hands_solution_packed_assets_loader.js',
+        'hands_solution_packed_assets.data',
+        wasmJsName,
+        wasmBinName,
+        'hands.binarypb',
+        'hand_landmark_full.tflite'
+      ];
+
+      let doneCount = 0;
+      camStatusEl.textContent = `加载手势模型 0/${requiredFiles.length}...`;
+
+      await Promise.all(requiredFiles.map(async (file) => {
+        await fetchBlobUrlWithFallback(file, 14000);
+        doneCount++;
+        camStatusEl.textContent = `加载手势模型 ${doneCount}/${requiredFiles.length}...`;
+      }));
+
+      // 3. Instantiate MediaPipe Hands pointing 100% to local pre-verified RAM Blob URLs
       handsInstance = new window.Hands({
-        locateFile: (file) => `${loadedBase}/${file}`
+        locateFile: (file) => {
+          const cleanName = String(file).split('/').pop().split('?')[0];
+          return mpBlobUrls[cleanName] || `${MP_CDN_BASES[0]}/${cleanName}`;
+        }
       });
-      // Use full modelComplexity=1 for accurate 3D finger joints on mobile front cameras,
-      // paired with lower confidence thresholds & lightweight 360p stream for low-latency 30fps tracking!
       handsInstance.setOptions({
         maxNumHands: 1,
         modelComplexity: 1,
@@ -2165,6 +2279,12 @@
         minTrackingConfidence: 0.40
       });
       handsInstance.onResults(onHandResults);
+
+      camStatusEl.textContent = '正在启动 AI 识别引擎...';
+      if (typeof handsInstance.initialize === 'function') {
+        await handsInstance.initialize();
+      }
+      handsReady = true;
     }
 
     // Aspect-corrected 2D distance so 9:16 portrait phone streams never distort X vs Y finger ratios!
@@ -2289,16 +2409,13 @@
     }
 
     function onHandResults(results) {
-      if (camVideo.videoWidth && camVideo.videoHeight) {
-        videoAspect = camVideo.videoWidth / camVideo.videoHeight;
-      }
-
+      mpFrameCounter++;
       const hands = results.multiHandLandmarks;
       if (!hands || hands.length === 0) {
         drawHandLandmarks(null);
         smoothedHandX = null;
         gestureStreakFrames = 0;
-        camStatusEl.textContent = '请将手掌放入镜头中...';
+        camStatusEl.textContent = '🟢 识别运行中 · 请将手放入画面';
         if (okHoldingPhoto && !manualFocusPhoto) releasePhotoToOrbit();
         return;
       }
@@ -2364,14 +2481,36 @@
 
     async function pumpMediaPipeFrame() {
       if (!cameraActive) return;
-      if (handsInstance && !mpSending && camVideo.readyState >= 2) {
-        mpSending = true;
-        try {
-          await handsInstance.send({ image: camVideo });
-        } catch (_e) {
-          // ignore transient frame error
+      if (handsInstance && handsReady && !mpSending) {
+        if (syntheticCamMode) {
+          mpSending = true;
+          videoAspect = 1.0;
+          mpInputCtx.fillStyle = '#140824';
+          mpInputCtx.fillRect(0, 0, mpInputCanvas.width, mpInputCanvas.height);
+          try {
+            await handsInstance.send({ image: mpInputCanvas });
+          } catch (_e) {}
+          mpSending = false;
+        } else if (camVideo.readyState >= 2 && camVideo.videoWidth > 0 && camVideo.videoHeight > 0) {
+          mpSending = true;
+          const vw = camVideo.videoWidth;
+          const vh = camVideo.videoHeight;
+          const scale = 320 / Math.max(vw, vh);
+          const cw = Math.max(64, Math.round(vw * scale));
+          const ch = Math.max(64, Math.round(vh * scale));
+          if (mpInputCanvas.width !== cw || mpInputCanvas.height !== ch) {
+            mpInputCanvas.width = cw;
+            mpInputCanvas.height = ch;
+          }
+          videoAspect = cw / ch;
+          mpInputCtx.drawImage(camVideo, 0, 0, cw, ch);
+          try {
+            await handsInstance.send({ image: mpInputCanvas });
+          } catch (_e) {
+            // transient frame skip
+          }
+          mpSending = false;
         }
-        mpSending = false;
       }
       mpLoopId = requestAnimationFrame(pumpMediaPipeFrame);
     }
@@ -2380,15 +2519,36 @@
       if (state === 'active') {
         btnCamera.innerHTML = '<span>🖐️</span><span class="lbl-full">关闭手势</span><span class="lbl-short">关手势</span>';
       } else if (state === 'loading') {
-        btnCamera.innerHTML = '<span>⏳</span><span class="lbl-full">启动手势...</span><span class="lbl-short">启动</span>';
+        btnCamera.innerHTML = '<span>⏳</span><span class="lbl-full">加载模型...</span><span class="lbl-short">加载中</span>';
       } else {
         btnCamera.innerHTML = '<span>📷</span><span class="lbl-full">开启手势</span><span class="lbl-short">手势</span>';
       }
     }
 
+    async function acquireFrontCameraStream() {
+      const constraintsList = [
+        { video: { facingMode: 'user', width: { ideal: 360 }, height: { ideal: 270 } }, audio: false },
+        { video: { facingMode: 'user' }, audio: false },
+        { video: true, audio: false }
+      ];
+      let lastErr = null;
+      for (const c of constraintsList) {
+        try {
+          return await navigator.mediaDevices.getUserMedia(c);
+        } catch (err) {
+          lastErr = err;
+          if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+            throw err;
+          }
+        }
+      }
+      throw lastErr || new Error('未检测到可用摄像头');
+    }
+
     async function toggleCameraGesture() {
       if (cameraActive) {
         cameraActive = false;
+        syntheticCamMode = false;
         if (mpLoopId) cancelAnimationFrame(mpLoopId);
         if (cameraStream) {
           cameraStream.getTracks().forEach((t) => t.stop());
@@ -2398,43 +2558,43 @@
         camCard.classList.add('inactive');
         btnCamera.classList.remove('active');
         setCameraButtonLabel('idle');
+        phaseTextEl.textContent = '点左下角「📷 手势」开启隔空操控';
         highlightChip('');
         return;
       }
 
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        showToast('当前环境需 HTTPS 或本地服务才能调用摄像头，可直接用触屏/鼠标互动');
+      const isTestMp = window.location.search.includes('testmp=1');
+      if (!isTestMp && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
+        showToast('当前浏览器环境不支持相机，请点击右上角 ··· 选择在系统默认浏览器中打开', 4200);
         return;
       }
 
       try {
         setCameraButtonLabel('loading');
-        camStatusEl.textContent = '正在加载手势模型...';
+        camStatusEl.textContent = '1/2 正在打开前置摄像头...';
         camCard.classList.remove('inactive');
 
-        const [stream] = await Promise.all([
-          navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: 'user',
-              width: { ideal: 360 },
-              height: { ideal: 270 },
-              frameRate: { ideal: 30 }
-            },
-            audio: false
-          }),
-          ensureMediaPipeHandsLoaded()
-        ]);
-        cameraStream = stream;
-        camVideo.srcObject = cameraStream;
-        await camVideo.play();
+        if (isTestMp) {
+          syntheticCamMode = true;
+        } else {
+          cameraStream = await acquireFrontCameraStream();
+          camVideo.srcObject = cameraStream;
+          camVideo.setAttribute('playsinline', 'true');
+          camVideo.setAttribute('webkit-playsinline', 'true');
+          await camVideo.play();
+        }
+
+        await ensureMediaPipeHandsLoaded();
 
         cameraActive = true;
         btnCamera.classList.add('active');
         setCameraButtonLabel('active');
-        camStatusEl.textContent = '手势已就绪，请伸出手掌';
-        showToast('手势识别已开启：✋张手炸开 · ✊握拳成树 · 👌OK看照片 · ↔️挥手旋转');
+        phaseTextEl.textContent = '星河圣诞树 · 隔空手势操控中';
+        camStatusEl.textContent = '正在预热识别首帧...';
+        showToast('✅ 手势引擎已启动：✋张手炸开 · ✊握拳成树 · 👌OK看照片 · ↔️挥手旋转', 3600);
         pumpMediaPipeFrame();
       } catch (err) {
+        syntheticCamMode = false;
         camCard.classList.add('inactive');
         btnCamera.classList.remove('active');
         setCameraButtonLabel('idle');
@@ -2442,10 +2602,11 @@
           cameraStream.getTracks().forEach((t) => t.stop());
           cameraStream = null;
         }
-        const msg = err && err.name === 'NotAllowedError'
-          ? '未获得摄像头权限，你仍可直接触屏/鼠标体验全部互动效果'
-          : '未能开启摄像头（请确认设备有摄像头且使用 HTTPS 专属链接）';
-        showToast(msg, 3800);
+        let msg = '手势启动失败：' + (err && err.message ? err.message : '请使用系统浏览器打开重试');
+        if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+          msg = '未获得相机权限：请在浏览器地址栏允许相机，若在微信内请点右上角「在默认浏览器打开」';
+        }
+        showToast(msg, 4500);
       }
     }
 
