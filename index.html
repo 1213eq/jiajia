@@ -2156,48 +2156,85 @@
       handsInstance = new window.Hands({
         locateFile: (file) => `${loadedBase}/${file}`
       });
+      // Use full modelComplexity=1 for accurate 3D finger joints on mobile front cameras,
+      // paired with lower confidence thresholds & lightweight 360p stream for low-latency 30fps tracking!
       handsInstance.setOptions({
         maxNumHands: 1,
-        modelComplexity: isMobile ? 0 : 1,
-        minDetectionConfidence: 0.62,
-        minTrackingConfidence: 0.58
+        modelComplexity: 1,
+        minDetectionConfidence: 0.45,
+        minTrackingConfidence: 0.40
       });
       handsInstance.onResults(onHandResults);
     }
 
+    // Aspect-corrected 2D distance so 9:16 portrait phone streams never distort X vs Y finger ratios!
+    let videoAspect = 1.0;
     function dist2D(a, b) {
-      return Math.hypot(a.x - b.x, a.y - b.y);
+      const dx = (a.x - b.x) * videoAspect;
+      const dy = a.y - b.y;
+      return Math.hypot(dx, dy);
+    }
+
+    function dist3D(a, b) {
+      const dx = (a.x - b.x) * videoAspect;
+      const dy = a.y - b.y;
+      const dz = (a.z - b.z) * videoAspect * 0.65;
+      return Math.hypot(dx, dy, dz);
+    }
+
+    // Tilt-invariant finger straightness: ~0.85-1.0 when extended, <0.66 when curled into palm
+    function fingerStraightness(lm, mcp, pip, dip, tip) {
+      const direct = dist3D(lm[mcp], lm[tip]);
+      const chain = dist3D(lm[mcp], lm[pip]) + dist3D(lm[pip], lm[dip]) + dist3D(lm[dip], lm[tip]);
+      return direct / Math.max(0.0001, chain);
+    }
+
+    function isFingerExtended(lm, mcp, pip, dip, tip) {
+      const straight = fingerStraightness(lm, mcp, pip, dip, tip);
+      const wristGain = dist2D(lm[0], lm[tip]) / Math.max(0.001, dist2D(lm[0], lm[pip]));
+      return straight > 0.75 && wristGain > 1.04;
+    }
+
+    function isFingerCurled(lm, mcp, pip, dip, tip) {
+      const straight = fingerStraightness(lm, mcp, pip, dip, tip);
+      const wristGain = dist2D(lm[0], lm[tip]) / Math.max(0.001, dist2D(lm[0], lm[pip]));
+      const mcpGain = dist2D(lm[0], lm[tip]) / Math.max(0.001, dist2D(lm[0], lm[mcp]));
+      return straight < 0.70 || wristGain < 1.05 || mcpGain < 1.32;
     }
 
     function classifyHandGesture(lm) {
       const wrist = lm[0];
-      const palmScale = Math.max(0.04, dist2D(wrist, lm[9]));
+      const palmScale = Math.max(0.035, dist2D(wrist, lm[9]));
 
-      const indexExt = dist2D(wrist, lm[8]) > dist2D(wrist, lm[6]) * 1.16;
-      const middleExt = dist2D(wrist, lm[12]) > dist2D(wrist, lm[10]) * 1.16;
-      const ringExt = dist2D(wrist, lm[16]) > dist2D(wrist, lm[14]) * 1.15;
-      const pinkyExt = dist2D(wrist, lm[20]) > dist2D(wrist, lm[18]) * 1.14;
-      const thumbOut = dist2D(lm[4], lm[17]) > palmScale * 0.92;
+      const indexExt = isFingerExtended(lm, 5, 6, 7, 8);
+      const middleExt = isFingerExtended(lm, 9, 10, 11, 12);
+      const ringExt = isFingerExtended(lm, 13, 14, 15, 16);
+      const pinkyExt = isFingerExtended(lm, 17, 18, 19, 20);
 
-      // OK Gesture: thumb tip (4) & index tip (8) pinched, remaining three fingers extended
+      const indexCurled = isFingerCurled(lm, 5, 6, 7, 8);
+      const middleCurled = isFingerCurled(lm, 9, 10, 11, 12);
+      const ringCurled = isFingerCurled(lm, 13, 14, 15, 16);
+      const pinkyCurled = isFingerCurled(lm, 17, 18, 19, 20);
+
+      // 1. OK Gesture (👌): thumb tip (4) & index tip (8) pinched, while at least 2 of middle/ring/pinky are extended
       const pinchRatio = dist2D(lm[4], lm[8]) / palmScale;
-      if (pinchRatio < 0.42 && middleExt && ringExt && pinkyExt) {
+      const thumbMiddleRatio = dist2D(lm[4], lm[12]) / palmScale;
+      const outerExtCount = (middleExt ? 1 : 0) + (ringExt ? 1 : 0) + (pinkyExt ? 1 : 0);
+      if (pinchRatio < 0.56 && outerExtCount >= 2 && thumbMiddleRatio > pinchRatio * 1.35) {
         return 'ok';
       }
 
-      // Open Palm: all fingers extended
+      // 2. Closed Fist (✊): at least 3 of 4 main fingers curled into palm (forgiving on angled mobile front cams)
+      const curledCount = (indexCurled ? 1 : 0) + (middleCurled ? 1 : 0) + (ringCurled ? 1 : 0) + (pinkyCurled ? 1 : 0);
       const extCount = (indexExt ? 1 : 0) + (middleExt ? 1 : 0) + (ringExt ? 1 : 0) + (pinkyExt ? 1 : 0);
-      if (extCount === 4 && thumbOut && pinchRatio > 0.55) {
-        return 'open';
+      if (curledCount >= 3 && extCount <= 1) {
+        return 'fist';
       }
 
-      // Closed Fist: 4 fingers curled into palm
-      const indexCurled = dist2D(wrist, lm[8]) < dist2D(wrist, lm[6]) * 1.06;
-      const middleCurled = dist2D(wrist, lm[12]) < dist2D(wrist, lm[10]) * 1.06;
-      const ringCurled = dist2D(wrist, lm[16]) < dist2D(wrist, lm[14]) * 1.06;
-      const pinkyCurled = dist2D(wrist, lm[20]) < dist2D(wrist, lm[18]) * 1.08;
-      if (indexCurled && middleCurled && ringCurled && pinkyCurled) {
-        return 'fist';
+      // 3. Open Palm (✋): 4 main fingers extended (or 3 main fingers + wide thumb-index spread)
+      const thumbSpread = dist2D(lm[4], lm[17]) > palmScale * 0.72 || pinchRatio > 0.55;
+      if ((extCount >= 4 && pinchRatio > 0.48) || (extCount >= 3 && thumbSpread && pinchRatio > 0.65 && curledCount === 0)) {
+        return 'open';
       }
 
       return 'move';
@@ -2217,32 +2254,51 @@
       camCtx.clearRect(0, 0, w, h);
       if (!lm) return;
 
-      camCtx.strokeStyle = 'rgba(255, 140, 224, 0.85)';
-      camCtx.lineWidth = 2;
+      // Match CSS object-fit: cover mapping for portrait phone cameras in 4:3 PIP box
+      const vw = camVideo.videoWidth || w;
+      const vh = camVideo.videoHeight || h;
+      const boxAspect = w / h;
+      const vidAspect = vw / vh;
+      let scaleX = 1.0;
+      let scaleY = 1.0;
+      if (vidAspect > boxAspect) {
+        scaleX = vidAspect / boxAspect;
+      } else {
+        scaleY = boxAspect / vidAspect;
+      }
+      const mapX = (nx) => ((1 - nx - 0.5) * scaleX + 0.5) * w;
+      const mapY = (ny) => ((ny - 0.5) * scaleY + 0.5) * h;
+
+      camCtx.strokeStyle = 'rgba(255, 168, 226, 0.9)';
+      camCtx.lineWidth = 2.2;
       for (const [a, b] of HAND_CONNECTIONS) {
         camCtx.beginPath();
-        camCtx.moveTo((1 - lm[a].x) * w, lm[a].y * h);
-        camCtx.lineTo((1 - lm[b].x) * w, lm[b].y * h);
+        camCtx.moveTo(mapX(lm[a].x), mapY(lm[a].y));
+        camCtx.lineTo(mapX(lm[b].x), mapY(lm[b].y));
         camCtx.stroke();
       }
 
       for (let i = 0; i < lm.length; i++) {
-        const x = (1 - lm[i].x) * w;
-        const y = lm[i].y * h;
-        camCtx.fillStyle = (i === 4 || i === 8) ? '#ffe299' : '#ffffff';
+        const x = mapX(lm[i].x);
+        const y = mapY(lm[i].y);
+        camCtx.fillStyle = (i === 4 || i === 8) ? '#ffe7a8' : '#ffffff';
         camCtx.beginPath();
-        camCtx.arc(x, y, (i === 4 || i === 8) ? 3.5 : 2.3, 0, Math.PI * 2);
+        camCtx.arc(x, y, (i === 4 || i === 8) ? 3.8 : 2.4, 0, Math.PI * 2);
         camCtx.fill();
       }
     }
 
     function onHandResults(results) {
+      if (camVideo.videoWidth && camVideo.videoHeight) {
+        videoAspect = camVideo.videoWidth / camVideo.videoHeight;
+      }
+
       const hands = results.multiHandLandmarks;
       if (!hands || hands.length === 0) {
         drawHandLandmarks(null);
         smoothedHandX = null;
         gestureStreakFrames = 0;
-        camStatusEl.textContent = '请将手放入镜头中...';
+        camStatusEl.textContent = '请将手掌放入镜头中...';
         if (okHoldingPhoto && !manualFocusPhoto) releasePhotoToOrbit();
         return;
       }
@@ -2252,18 +2308,21 @@
 
       if (introActive) finishIntroImmediately();
 
-      const palmX = 1.0 - (lm[0].x * 0.45 + lm[9].x * 0.55);
+      // Low-latency horizontal hand rotation (responsive even to gentle wrist/hand waves on mobile!)
+      const palmX = 1.0 - (lm[0].x * 0.35 + lm[9].x * 0.65);
       if (smoothedHandX === null) {
         smoothedHandX = palmX;
       } else {
-        const prevX = smoothedHandX;
-        smoothedHandX = prevX + (palmX - prevX) * 0.35;
-        const deltaX = smoothedHandX - prevX;
-        if (Math.abs(deltaX) > 0.0025) {
-          targetYaw += deltaX * 5.4;
+        const rawDelta = palmX - smoothedHandX;
+        smoothedHandX += rawDelta * 0.62;
+        if (Math.abs(rawDelta) > 0.0012 && !okHoldingPhoto) {
+          targetYaw += rawDelta * 8.6;
         }
-        if (smoothedHandX < 0.22) targetYaw -= (0.22 - smoothedHandX) * 0.085;
-        else if (smoothedHandX > 0.78) targetYaw += (smoothedHandX - 0.78) * 0.085;
+        // Edge-zone continuous pan when holding hand near left/right sides of camera
+        if (!okHoldingPhoto) {
+          if (smoothedHandX < 0.26) targetYaw -= (0.26 - smoothedHandX) * 0.14;
+          else if (smoothedHandX > 0.74) targetYaw += (smoothedHandX - 0.74) * 0.14;
+        }
       }
 
       const rawGesture = classifyHandGesture(lm);
@@ -2274,7 +2333,8 @@
         gestureStreakFrames = 1;
       }
 
-      if (gestureStreakFrames >= 3) {
+      // Fast 2-frame (~60ms) confirmation for snappy mobile response without false jitter
+      if (gestureStreakFrames >= 2) {
         if (rawGesture === 'open') {
           targetExplode = 1.0;
           if (okHoldingPhoto) releasePhotoToOrbit();
@@ -2296,7 +2356,7 @@
           highlightChip('ok');
         } else {
           if (okHoldingPhoto && !manualFocusPhoto) releasePhotoToOrbit();
-          camStatusEl.textContent = '↔️ 左右移动 · 旋转视角';
+          camStatusEl.textContent = '↔️ 左右挥手 · 旋转视角';
           highlightChip('move');
         }
       }
@@ -2352,18 +2412,21 @@
         camStatusEl.textContent = '正在加载手势模型...';
         camCard.classList.remove('inactive');
 
-        cameraStream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: 'user',
-            width: { ideal: 480 },
-            height: { ideal: 360 }
-          },
-          audio: false
-        });
+        const [stream] = await Promise.all([
+          navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: 'user',
+              width: { ideal: 360 },
+              height: { ideal: 270 },
+              frameRate: { ideal: 30 }
+            },
+            audio: false
+          }),
+          ensureMediaPipeHandsLoaded()
+        ]);
+        cameraStream = stream;
         camVideo.srcObject = cameraStream;
         await camVideo.play();
-
-        await ensureMediaPipeHandsLoaded();
 
         cameraActive = true;
         btnCamera.classList.add('active');
